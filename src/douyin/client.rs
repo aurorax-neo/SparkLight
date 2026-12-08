@@ -608,7 +608,8 @@ impl DouyinClient {
         } else {
             None
         };
-        let encrypted_cookie = secret.encrypt(self.get_current_cookie().as_bytes())?;
+        let current_cookie = self.get_current_cookie();
+        let encrypted_cookie = secret.encrypt(current_cookie.as_bytes())?;
         let encrypted_context = secret.encrypt(&serde_json::to_vec(&context)?)?;
         let mut tx = pool.begin().await?;
         let changed=sqlx::query("UPDATE accounts SET encrypted_cookie=?1 WHERE id=?2 AND encrypted_cookie=?3 AND uid=?4 AND status='ACTIVE'")
@@ -619,6 +620,38 @@ impl DouyinClient {
         );
         sqlx::query("INSERT INTO account_web_contexts(account_id,encrypted_context) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET encrypted_context=excluded.encrypted_context")
             .bind(account_id).bind(encrypted_context).execute(&mut *tx).await?;
+        // 同步最新 Cookie（如 TokenBeat 滑动续签后的 sid_guard）到原生会话快照，
+        // 避免后续 10 分钟原生巡检把 accounts.encrypted_cookie 覆盖回旧值。
+        if let Some(existing_native_enc) = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT encrypted_session FROM account_native_sessions WHERE account_id=?1",
+        )
+        .bind(account_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if let Ok(plain) = secret.decrypt(&existing_native_enc) {
+                if let Ok(mut native) =
+                    serde_json::from_slice::<super::login::NativeSessionRecord>(&plain)
+                {
+                    if native.uid == uid.to_string() && native.cookie != current_cookie {
+                        native.cookie = current_cookie;
+                        if native.validate().is_ok() {
+                            if let Ok(updated_native_enc) =
+                                secret.encrypt(&serde_json::to_vec(&native)?)
+                            {
+                                sqlx::query(
+                                    "UPDATE account_native_sessions SET encrypted_session=?1 WHERE account_id=?2",
+                                )
+                                .bind(updated_native_enc)
+                                .bind(account_id)
+                                .execute(&mut *tx)
+                                .await?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(encrypted_device) = encrypted_device {
             sqlx::query("INSERT INTO account_device_profiles(account_id,encrypted_profile) VALUES(?1,?2) ON CONFLICT(account_id) DO UPDATE SET encrypted_profile=excluded.encrypted_profile")
                 .bind(account_id)
@@ -714,8 +747,8 @@ impl DouyinClient {
         };
 
         let now = chrono::Utc::now().timestamp();
-        if let Some(mat) = &material {
-            if !mat.is_stale(now, 86400 * 3) {
+        if let Some(mat) = material {
+            if !mat.is_stale(now, super::pcim_guard::MAX_GUARD_AGE_SECS) {
                 // 优先通过标准只读接口安全拉取 DTrait 中央公钥（若未配置）
                 #[cfg(not(test))]
                 if self
@@ -728,25 +761,15 @@ impl DouyinClient {
                 {
                     self.acquire_dtrait_config().await.ok();
                 }
-                return Ok((key, mat.clone()));
+                return Ok((key, mat));
             }
-        }
-
-        if let Some(material) = material {
-            if material.is_stale(now, 86400 * 3) {
-                // 票据到期后不能继续拿旧 ticket 签名；先向官方换票，失败则保留现有登录态。
-                if let Ok(refreshed) = self.refresh_guard_ticket().await {
-                    return Ok((key, refreshed));
-                }
-            }
-            return Ok((key, material));
         }
         #[cfg(test)]
         if im_identity_tests::active() {
             anyhow::bail!("OFFLINE_MOCK_NO_GUARD_BOUND");
         }
         anyhow::bail!(
-            "当前账号尚未绑定有效的 Guard 签名票据材料（或已超过 72 小时有效期），已安全拦截发送以防被平台注销会话；请在账号管理对该账号重新登录一次以刷新官方票据"
+            "当前账号尚未绑定有效的 Guard 签名票据材料（或已超过有效期），已安全拦截发送以防被平台注销会话；请在账号管理对该账号重新登录一次以刷新官方票据"
         );
     }
 
@@ -777,28 +800,10 @@ impl DouyinClient {
         let pub_b64 = key.public_key_base64();
         // 必须复用官方字段顺序；官方仅用 encodeURIComponent 转义 padding '='，
         // 套用 form_urlencoded 会额外转义 '+' 与 '/'，与浏览器指纹不一致。
-        let client_data_b64 = base64::engine::general_purpose::STANDARD
-            .encode(super::pcim_guard::guard_declaration_json(&pub_b64)?.as_bytes());
-        let client_data_encoded = client_data_b64.replace('=', "%3D");
+        let cookie_with_guard =
+            super::pcim_guard::align_guard_cookie(&cookie, &pub_b64, None)?;
 
-        let cookie_with_guard = {
-            let mut items: Vec<String> = cookie
-                .split(';')
-                .map(|p| p.trim().to_string())
-                .filter(|p| {
-                    !p.starts_with("bd_ticket_guard_client_data=")
-                        && !p.starts_with("bd_ticket_guard_client_web_domain=")
-                        && !p.starts_with("bd_ticket_guard_server_data=")
-                        && !p.starts_with("bd_ticket_guard_web_domain=")
-                })
-                .collect();
-            items.push(format!("bd_ticket_guard_client_data={client_data_encoded}"));
-            items.push("bd_ticket_guard_client_web_domain=2".to_string());
-            items.join("; ")
-        };
-        *self.current_cookie.lock().unwrap() = cookie_with_guard;
-
-        let request = self.web_request(
+        let mut built_request = self.web_request(
             Method::POST,
             "https://www.douyin.com/passport/ticket_guard/get_client_cert/?aid=6383&type=trait&sdk_version=1.0.25&is_from_ttaccountsdk=1",
         )?
@@ -808,9 +813,15 @@ impl DouyinClient {
         .header("bd-ticket-guard-web-version", "2")
         .header("bd-ticket-guard-version", "2")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .body("server_data=1&need_session_dtrait=1");
+        .body("server_data=1&need_session_dtrait=1")
+        .build()?;
+        built_request.headers_mut().insert(
+            header::COOKIE,
+            header::HeaderValue::from_str(&cookie_with_guard)
+                .context("Guard 换票 Cookie 格式无效")?,
+        );
 
-        let (response_headers, bytes, _guard) = self.execute_web(request.build()?).await?;
+        let (response_headers, bytes, _guard) = self.execute_web(built_request).await?;
         self.merge_response_headers(&response_headers);
 
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -2799,14 +2810,11 @@ mod tests {
         let client = token_beat_client();
         let before_cookie = client.get_current_cookie();
         let before_context = serde_json::to_value(client.web_context_snapshot().unwrap()).unwrap();
-        let foreign = token_beat_token(
-            b"offline-device-binding-9999",
-            b"offline-identity-proof-0002",
-        );
+        let malformed = token_beat_token(b"offline-device-binding-0001", b"short");
         assert!(
             client
                 .apply_token_beat_response(
-                    &token_beat_headers(&foreign),
+                    &token_beat_headers(&malformed),
                     br#"{"error_code":0,"error_name":"success"}"#,
                 )
                 .is_err()

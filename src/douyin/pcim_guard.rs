@@ -14,6 +14,10 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+/// Guard 票据的本地最大保守有效期（与设备层 180 天信任周期对齐，避免在滚动续期的 60 天会话中途自杀）。
+pub const MAX_GUARD_AGE_DAYS: i64 = 180;
+pub const MAX_GUARD_AGE_SECS: i64 = MAX_GUARD_AGE_DAYS * 86400;
+
 /// 官方抖音 Web 端 PCIM Guard 服务端 SPKI 公钥 (secp256r1 P-256)
 /// Base64: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhNpZQz5X3PEavuSeR14YOHnRYz5whd1GuyQaIhP36D/Zuy+RCyHL8QoBMWkQh20PJAgivwK2eBV/6gqG2QJE6A==
 pub const OFFICIAL_SERVER_SPKI_DER: &[u8] = &[
@@ -341,7 +345,7 @@ impl GuardKey {
         ensure!(
             timestamp
                 .checked_sub(material.acquired_at)
-                .is_some_and(|v| (0..=86400 * 30).contains(&v)),
+                .is_some_and(|v| (0..=MAX_GUARD_AGE_SECS).contains(&v)),
             "GUARD_MATERIAL_STALE"
         );
         let input = format!(
@@ -455,12 +459,12 @@ impl BoundGuardMaterial {
         ensure!(cert_pub == expected_public, "GUARD_KEY_BINDING_MISMATCH");
         let now = chrono::Utc::now().timestamp();
         ensure!(
-            now.saturating_sub(acquired_at) <= 86400 * 30,
+            now.saturating_sub(acquired_at) <= MAX_GUARD_AGE_SECS,
             "GUARD_MATERIAL_EXPIRED_BY_ACQUIRED_AT: 当前账号 Guard 签名票据材料已超过有效期，已安全拦截发送以防被平台注销会话；请重新同步凭证"
         );
         if let Some(ct) = data.create_time {
             ensure!(
-                ct <= 0 || now.saturating_sub(ct) <= 86400 * 30,
+                ct <= 0 || now.saturating_sub(ct) <= MAX_GUARD_AGE_SECS,
                 "GUARD_MATERIAL_EXPIRED_BY_CREATE_TIME: 当前账号 Guard 签名票据已过期，已安全拦截发送以防被平台注销会话；请重新同步凭证"
             );
         }
@@ -470,7 +474,7 @@ impl BoundGuardMaterial {
                     let cst = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
                     let current_date = chrono::Utc::now().with_timezone(&cst).date_naive();
                     ensure!(
-                        (current_date - log_date).num_days() <= 30,
+                        (current_date - log_date).num_days() <= MAX_GUARD_AGE_DAYS,
                         "GUARD_MATERIAL_EXPIRED_BY_LOG_ID: 当前账号 Guard 签名票据已超过有效期，已安全拦截发送以防被平台注销会话；请重新同步凭证"
                     );
                 }
@@ -510,7 +514,10 @@ impl BoundGuardMaterial {
         self.acquired_at
     }
     pub fn validate_freshness(&self, now: i64) -> Result<()> {
-        anyhow::ensure!(!self.is_stale(now, 86400 * 30), "GUARD_MATERIAL_STALE");
+        anyhow::ensure!(
+            !self.is_stale(now, MAX_GUARD_AGE_SECS),
+            "GUARD_MATERIAL_STALE"
+        );
         Ok(())
     }
 }
@@ -703,7 +710,7 @@ mod tests {
             (2, COOKIE, 1700000001),
             (1, "sessionid=changed", 1700000001),
             (1, COOKIE, 1699999999),
-            (1, COOKIE, 1700000000 + 86400 * 30 + 1),
+            (1, COOKIE, 1700000000 + MAX_GUARD_AGE_SECS + 1),
         ] {
             assert!(
                 a.sign_send(&bound, uid, cookie, ts, GuardMode::Ecdsa)
@@ -813,7 +820,7 @@ mod tests {
     fn from_saved_rejects_ancient_create_time() {
         let key = key(1);
         let now = chrono::Utc::now().timestamp();
-        let ancient_time = now - 86400 * 35; // 35天前
+        let ancient_time = now - (MAX_GUARD_AGE_SECS + 86400 * 5); // 超过最大有效期
         let json = serde_json::to_string(&serde_json::json!({
             "ticket": "hash.ancient",
             "ts_sign": "ts.2.test",
@@ -823,11 +830,24 @@ mod tests {
         .unwrap();
 
         let err = BoundGuardMaterial::from_saved(&json, 1, COOKIE, now, &key.public_key_base64());
-        assert!(err.is_err(), "35天前生成的古老票据必须被拒绝以防平台 KICK");
+        assert!(err.is_err(), "超过最大有效期的古老票据必须被拒绝以防平台 KICK");
         assert!(
             err.unwrap_err()
                 .to_string()
                 .contains("EXPIRED_BY_CREATE_TIME")
+        );
+
+        let mid_time = now - 86400 * 35; // 35天前，处于 60 天滚动会话 / 180 天设备信任期内
+        let mid_json = serde_json::to_string(&serde_json::json!({
+            "ticket": "hash.mid",
+            "ts_sign": "ts.2.test",
+            "client_cert": format!("pub.{}", key.public_key_base64()),
+            "create_time": mid_time
+        }))
+        .unwrap();
+        assert!(
+            BoundGuardMaterial::from_saved(&mid_json, 1, COOKIE, now, &key.public_key_base64())
+                .is_ok()
         );
 
         let fresh_time = now - 3600; // 1小时前

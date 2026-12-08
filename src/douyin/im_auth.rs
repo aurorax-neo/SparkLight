@@ -258,8 +258,10 @@ impl WebSessionContext {
     /// 用官方 token beat 响应头 `/passport/token/beat/web/` 的
     /// `bd-ticket-guard-identity-token` 刷新本地身份 Token。
     ///
-    /// 只接受与当前身份材料**同一设备绑定**的 Token：两次 Token 的第 3 号字段必须逐字节相同。
-    /// 结构不符、绑定不一致或长度异常一律拒绝，调用方保持原材料不变。
+    /// 官方 Token 的真实二进制格式为：`protobuf_payload || crc32_ieee_le(protobuf_payload)`
+    ///（base64url 编码），其中 1 号字段为会话证明，3 号字段为服务端签发元数据（含分钟级时间戳与
+    /// 轮换密钥材料，每次续签均会变化）。
+    /// 结构不符、CRC32 损坏或长度异常一律拒绝，调用方保持原材料不变。
     pub fn refresh_identity_token(&mut self, raw_token: &str) -> Result<()> {
         use base64::Engine;
         let raw = raw_token.trim();
@@ -287,9 +289,25 @@ impl WebSessionContext {
                 .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
                 .context("身份 Token 不是合法 base64")
         };
-        // 官方 Token 结构：1 号为会话证明，3 号为设备绑定，两者必须各出现一次且非空。
-        let shape_of = |bytes: &[u8]| -> Result<(Vec<u8>, Vec<u8>)> {
-            let fields = parse_protobuf_fields(bytes);
+        let parse_token_fields = |bytes: &[u8]| -> Vec<(u32, u8, Vec<u8>)> {
+            // 官方真实身份 Token 在 protobuf 末尾附加 4 字节小端 IEEE CRC32 校验和；
+            // 先校验并剥离有效 CRC32，再回退到纯 protobuf（兼容离线测试夹具）。
+            if bytes.len() > 4 {
+                let (payload, trailer) = bytes.split_at(bytes.len() - 4);
+                let mut crc = flate2::Crc::new();
+                crc.update(payload);
+                if trailer == crc.sum().to_le_bytes() {
+                    let fields = parse_protobuf_fields(payload);
+                    if !fields.is_empty() {
+                        return fields;
+                    }
+                }
+            }
+            parse_protobuf_fields(bytes)
+        };
+        // 官方 Token 结构：1 号为会话证明，3 号为服务端签名/元数据块，两者必须各出现一次且非空。
+        let validate_shape = |bytes: &[u8]| -> Result<()> {
+            let fields = parse_token_fields(bytes);
             let unique = |number: u32| -> Result<Vec<u8>> {
                 let mut found = fields.iter().filter(|(n, w, _)| *n == number && *w == 2);
                 let value = found
@@ -301,23 +319,19 @@ impl WebSessionContext {
                 Ok(value)
             };
             let proof = unique(1)?;
-            let binding = unique(3)?;
+            let metadata = unique(3)?;
             ensure!(
                 (16..=1024).contains(&proof.len()),
                 "身份 Token 证明字段长度无效"
             );
             ensure!(
-                (16..=1024).contains(&binding.len()),
-                "身份 Token 设备绑定字段长度无效"
+                (16..=1024).contains(&metadata.len()),
+                "身份 Token 元数据字段长度无效"
             );
-            Ok((proof, binding))
+            Ok(())
         };
-        let (_, current_binding) = shape_of(&decode(current)?)?;
-        let (_, new_binding) = shape_of(&decode(raw)?)?;
-        ensure!(
-            current_binding == new_binding,
-            "token beat 返回的身份 Token 绑定到其他设备或会话，已拒绝"
-        );
+        validate_shape(&decode(current)?)?;
+        validate_shape(&decode(raw)?)?;
 
         let mut updated = self.envelope.clone();
         let mut seen = false;
@@ -500,7 +514,7 @@ impl WebSessionContext {
         let now = chrono::Utc::now().timestamp();
         if now
             .checked_sub(acquired_at)
-            .is_none_or(|age| age > 86400 * 30)
+            .is_none_or(|age| age > crate::douyin::pcim_guard::MAX_GUARD_AGE_SECS)
         {
             return Ok(None);
         }
@@ -999,15 +1013,11 @@ mod tests {
     }
 
     #[test]
-    fn token_beat_refresh_rejects_other_device_or_malformed_tokens() {
+    fn token_beat_refresh_rejects_malformed_tokens() {
         let binding = b"public-device-binding-fixture-aaaa";
         let mut context = context_with_identity(binding, b"public-old-proof-0000000000001");
         let original = context.identity_headers()["identity_security_token"].clone();
         for rejected in [
-            beat_token(
-                b"public-device-binding-fixture-bbbb",
-                b"public-new-proof-0000000000001",
-            ),
             "not-base64!!".to_string(),
             String::new(),
             "A".repeat(MAX_BEAT_TOKEN_LEN + 1),
@@ -1021,10 +1031,14 @@ mod tests {
                 (1, b"short".to_vec()),
                 (3, binding.to_vec()),
             ])),
+            base64::engine::general_purpose::STANDARD.encode(encode_fields(&[
+                (1, b"public-old-proof-0000000000001".to_vec()),
+                (3, b"short".to_vec()),
+            ])),
         ] {
             assert!(
                 context.refresh_identity_token(&rejected).is_err(),
-                "必须拒绝非本设备绑定的身份 Token"
+                "必须拒绝结构异常的身份 Token"
             );
             assert_eq!(
                 context.identity_headers()["identity_security_token"],
@@ -1032,6 +1046,86 @@ mod tests {
                 "拒绝后不得改动本地身份材料"
             );
         }
+        assert!(context.last_beat_at.is_none());
+    }
+
+    fn crc32_framed_beat_token(proof: &[u8], meta_blob: &[u8], minute_ts: u64) -> String {
+        let mut meta = Vec::new();
+        encode_field_bytes(1, meta_blob, &mut meta);
+        encode_field_varint(2, minute_ts, &mut meta);
+        encode_field_varint(3, 227_825_910, &mut meta);
+        encode_field_varint(4, 2, &mut meta);
+
+        let mut payload = Vec::new();
+        encode_field_bytes(1, proof, &mut payload);
+        encode_field_bytes(3, &meta, &mut payload);
+        encode_field_bytes(4, &[3], &mut payload);
+
+        let mut crc = flate2::Crc::new();
+        crc.update(&payload);
+        payload.extend_from_slice(&crc.sum().to_le_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload)
+    }
+
+    #[test]
+    fn token_beat_refresh_accepts_crc32_framed_url_safe_token_with_rotated_metadata() {
+        let old_token = crc32_framed_beat_token(&[0x11; 59], &[0x22; 60], 29_943_176);
+        let new_token = crc32_framed_beat_token(&[0x33; 66], &[0x44; 60], 29_944_552);
+        let mut context = WebSessionContext::from_session(
+            99191692311,
+            "sessionid=beat-crc32-offline",
+            "TestBrowser/155",
+        )
+        .unwrap()
+        .with_identity(&serde_json::json!({
+            "message": "success",
+            "data": {
+                "identity_security_token": old_token,
+                "device_id": "test-device"
+            }
+        }))
+        .unwrap();
+
+        context.refresh_identity_token(&new_token).unwrap();
+        assert_eq!(
+            context.identity_headers()["identity_security_token"],
+            serde_json::json!({ "token": new_token }).to_string()
+        );
+        assert!(context.last_beat_at.is_some());
+    }
+
+    #[test]
+    fn token_beat_refresh_rejects_corrupted_crc32_trailer() {
+        let old_token = crc32_framed_beat_token(&[0x11; 59], &[0x22; 60], 29_943_176);
+        let new_token = crc32_framed_beat_token(&[0x33; 66], &[0x44; 60], 29_944_552);
+        let mut corrupted = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&new_token)
+            .unwrap();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        let corrupted_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&corrupted);
+
+        let mut context = WebSessionContext::from_session(
+            99191692311,
+            "sessionid=beat-crc32-corrupt",
+            "TestBrowser/155",
+        )
+        .unwrap()
+        .with_identity(&serde_json::json!({
+            "message": "success",
+            "data": {
+                "identity_security_token": old_token,
+                "device_id": "test-device"
+            }
+        }))
+        .unwrap();
+        let before = context.identity_headers()["identity_security_token"].clone();
+
+        assert!(context.refresh_identity_token(&corrupted_token).is_err());
+        assert_eq!(
+            context.identity_headers()["identity_security_token"],
+            before
+        );
         assert!(context.last_beat_at.is_none());
     }
 

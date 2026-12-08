@@ -653,3 +653,92 @@ async fn friend_sync_keeps_contacts_when_no_im_conversations_exist() {
     assert!(friends[0].is_sparked_today.is_none());
     assert!(!seen().iter().any(|p| p == "/v1/message/send"));
 }
+
+#[tokio::test]
+async fn persist_im_session_syncs_renewed_cookie_to_native_session() {
+    let pool = crate::db::init_pool("sqlite::memory:").await.unwrap();
+    let secret = crate::crypto::SecretBox::new(&[64; 32]);
+    let now = chrono::Utc::now();
+    let old_cookie = "sessionid=sync-sid-001; sid_guard=sync-sid-001%7C1794452392%7C5184000%7CMon%2C+11-Jan-2027+02%3A59%3A52+GMT";
+    let renewed_cookie = "sessionid=sync-sid-001; sid_guard=sync-sid-001%7C1796694469%7C4927731%7CWed%2C+03-Feb-2027+02%3A36%3A40+GMT";
+    let enc_old = secret.encrypt(old_cookie.as_bytes()).unwrap();
+    crate::db::insert_account(
+        &pool,
+        &crate::model::Account {
+            id: "acc_sync_native".into(),
+            alias: "同步原生测试".into(),
+            sec_uid: Some("sec_sync".into()),
+            uid: Some(UID.to_string()),
+            nickname: Some("sync".into()),
+            avatar_url: None,
+            encrypted_cookie: enc_old.clone(),
+            status: "ACTIVE".into(),
+            bark_key_override: None,
+            last_checked_at: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    let native = super::super::login::NativeSessionRecord {
+        device: super::super::login::NativeDevice::derive("acc_sync_native"),
+        cookie: old_cookie.into(),
+        uid: UID.to_string(),
+        sec_uid: "sec_sync".into(),
+        nickname: "sync".into(),
+        avatar_url: String::new(),
+        mobile: String::new(),
+        session_key: None,
+        d_ticket: None,
+        x_tt_token: Some("tok".into()),
+        token_encrypted: None,
+        ts_sign: None,
+        attest_ts_sign: None,
+        mfa_token: None,
+        guard_key_hex: None,
+        guard_server_data: None,
+        dtrait_pk1_pem: None,
+        dtrait_version: None,
+        logged_in_at: 1794452392,
+        last_verified_at: Some(1794452400),
+        last_beat_at: Some(1794452400),
+    };
+    crate::db::persist_native_session(&pool, &secret, "acc_sync_native", &native)
+        .await
+        .unwrap();
+    let current_account = crate::db::get_account(&pool, "acc_sync_native")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let client = DouyinClient::new(renewed_cookie, "sync-test").unwrap();
+    *client.verified_uid.lock().unwrap() = Some(UID);
+    let ctx = super::super::im_auth::WebSessionContext::from_session(
+        UID,
+        renewed_cookie,
+        &client.device().user_agent,
+    )
+    .unwrap();
+    client.set_web_context(ctx).unwrap();
+    client
+        .persist_im_session(
+            &pool,
+            &secret,
+            "acc_sync_native",
+            &current_account.encrypted_cookie,
+            Some(&UID.to_string()),
+        )
+        .await
+        .unwrap();
+
+    let saved_native = crate::db::load_native_session(&pool, &secret, "acc_sync_native")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        super::super::im_auth::sid_guard_expiry(&saved_native.cookie),
+        super::super::im_auth::sid_guard_expiry(renewed_cookie),
+        "persist_im_session 必须同步把续期后的 Cookie 写入 account_native_sessions"
+    );
+}

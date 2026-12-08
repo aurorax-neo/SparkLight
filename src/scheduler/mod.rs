@@ -35,6 +35,22 @@ const NATIVE_CHECK_INTERVAL_SECS: i64 = 30 * 60;
 /// 同一账号两次续期尝试之间的最小间隔，失败后不会每五分钟重复请求。
 const SESSION_REFRESH_RETRY_INTERVAL_SECS: i64 = 6 * 3600;
 
+fn same_active_session(original: &str, stored: &str, current: &str) -> bool {
+    if stored == original || stored == current {
+        return true;
+    }
+    let Ok(stored_hash) = crate::douyin::im_auth::session_hash(stored) else {
+        return false;
+    };
+    let Ok(original_hash) = crate::douyin::im_auth::session_hash(original) else {
+        return false;
+    };
+    let Ok(current_hash) = crate::douyin::im_auth::session_hash(current) else {
+        return false;
+    };
+    stored_hash == original_hash && stored_hash == current_hash
+}
+
 fn identity_refresh_due(
     context: Option<&crate::douyin::im_auth::WebSessionContext>,
     now: i64,
@@ -1650,7 +1666,7 @@ impl SparkEngine {
         anyhow::ensure!(
             current.status == "ACTIVE"
                 && current.uid == account.uid
-                && (stored == original || stored == client.get_current_cookie()),
+                && same_active_session(&original, &stored, &client.get_current_cookie()),
             ExecutionDiagnostic::SessionUnconfirmed
         );
         client
@@ -1691,7 +1707,7 @@ impl SparkEngine {
             anyhow::ensure!(
                 current.status == "ACTIVE"
                     && current.uid == account.uid
-                    && (stored == original || stored == client.get_current_cookie()),
+                    && same_active_session(&original, &stored, &client.get_current_cookie()),
                 ExecutionDiagnostic::SessionUnconfirmed
             );
             client.configure_pcim_initial_force(
@@ -2948,5 +2964,64 @@ mod diagnostic_tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_im_identity_allows_sliding_sid_guard_cookie_across_requests() {
+        let (engine, mut account, _) = fixture().await;
+        let c0 = "sessionid=slide-sid-001; sid_guard=slide-sid-001%7C1794452392%7C5184000%7CMon%2C+11-Jan-2027+02%3A59%3A52+GMT";
+        let c1 = "sessionid=slide-sid-001; sid_guard=slide-sid-001%7C1796694469%7C4927731%7CWed%2C+03-Feb-2027+02%3A36%3A40+GMT";
+        let c2 = "sessionid=slide-sid-001; sid_guard=slide-sid-001%7C1796694470%7C4927730%7CWed%2C+03-Feb-2027+02%3A36%3A40+GMT";
+
+        account.encrypted_cookie = engine.secret_box.encrypt(c0.as_bytes()).unwrap();
+        let enc_c1 = engine.secret_box.encrypt(c1.as_bytes()).unwrap();
+        sqlx::query("UPDATE accounts SET encrypted_cookie=?1 WHERE id=?2")
+            .bind(&enc_c1)
+            .bind(&account.id)
+            .execute(&engine.pool)
+            .await
+            .unwrap();
+
+        let client = DouyinClient::new(c2, &account.alias).unwrap();
+        let mut ctx = WebSessionContext::from_session(
+            99191692311,
+            c2,
+            &client.device().user_agent,
+        )
+        .unwrap()
+        .with_identity(&serde_json::json!({
+            "message": "success",
+            "data": {
+                "identity_security_token": "public-fresh-token",
+                "device_id": "public-device"
+            }
+        }))
+        .unwrap();
+        ctx.identity_acquired_at = Some(Utc::now().timestamp());
+        client.set_web_context(ctx).unwrap();
+        assert!(matches!(
+            client.check_cookie().await,
+            crate::douyin::types::CheckCookieResult::Valid(_)
+        ));
+
+        engine
+            .prepare_im_identity(&client, &account)
+            .await
+            .expect("同一 sessionid 下 sid_guard 滑动更新不得被误判为 SESSION_UNCONFIRMED");
+
+        // 若数据库中的 sessionid 被另一轮登录替换，仍必须 fail-closed 拒绝
+        let swapped = "sessionid=different-login-sid; sid_guard=different-login-sid%7C1796694471%7C5184000%7CThu%2C+04-Feb-2027+02%3A36%3A40+GMT";
+        let enc_swapped = engine.secret_box.encrypt(swapped.as_bytes()).unwrap();
+        sqlx::query("UPDATE accounts SET encrypted_cookie=?1 WHERE id=?2")
+            .bind(&enc_swapped)
+            .bind(&account.id)
+            .execute(&engine.pool)
+            .await
+            .unwrap();
+        let err = engine.prepare_im_identity(&client, &account).await.unwrap_err();
+        assert_eq!(
+            ExecutionDiagnostic::classify(&err),
+            ExecutionDiagnostic::SessionUnconfirmed
+        );
     }
 }

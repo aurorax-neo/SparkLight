@@ -297,27 +297,56 @@ pub async fn persist_native_session(
     record: &crate::douyin::login::NativeSessionRecord,
 ) -> Result<()> {
     record.validate()?;
-    let encrypted_native = secret.encrypt(&serde_json::to_vec(record)?)?;
-    let encrypted_cookie = secret.encrypt(record.cookie.as_bytes())?;
+    let mut transaction = pool.begin().await?;
+    let mut effective_record = record.clone();
+
+    // 若同 sessionid 在 accounts 表中已经通过 Web TokenBeat 或 IM 滑动续期拿到更新的 sid_guard，
+    // 例行原生会话检查/保活不得把 accounts.encrypted_cookie 和原生快照回滚到更旧的 sid_guard。
+    let existing_account_cookie: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT encrypted_cookie FROM accounts WHERE id=?1")
+            .bind(account_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if let Some(existing_enc) = existing_account_cookie {
+        if let Ok(existing_plain) = secret.decrypt(&existing_enc) {
+            if let Ok(existing_cookie) = String::from_utf8(existing_plain) {
+                let same_session =
+                    crate::douyin::im_auth::session_hash(&existing_cookie).ok()
+                        == crate::douyin::im_auth::session_hash(&effective_record.cookie).ok()
+                        && crate::douyin::im_auth::session_hash(&existing_cookie).is_ok();
+                let existing_exp = crate::douyin::im_auth::sid_guard_expiry(&existing_cookie);
+                let incoming_exp =
+                    crate::douyin::im_auth::sid_guard_expiry(&effective_record.cookie);
+                if same_session
+                    && existing_exp.is_some()
+                    && incoming_exp.is_none_or(|inc| existing_exp.unwrap() > inc)
+                {
+                    effective_record.cookie = existing_cookie;
+                }
+            }
+        }
+    }
+
+    let encrypted_native = secret.encrypt(&serde_json::to_vec(&effective_record)?)?;
+    let encrypted_cookie = secret.encrypt(effective_record.cookie.as_bytes())?;
     let existing_context: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT encrypted_context FROM account_web_contexts WHERE account_id=?1",
     )
     .bind(account_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *transaction)
     .await?;
     let rebound_context = existing_context.and_then(|encrypted| {
         let plain = secret.decrypt(&encrypted).ok()?;
         let mut context =
             serde_json::from_slice::<crate::douyin::im_auth::WebSessionContext>(&plain).ok()?;
-        if context.uid.to_string() != record.uid {
+        if context.uid.to_string() != effective_record.uid {
             return None;
         }
-        match context.rebind_session(&record.cookie) {
+        match context.rebind_session(&effective_record.cookie) {
             Ok(true) => Some(secret.encrypt(&serde_json::to_vec(&context).ok()?).ok()?),
             _ => None,
         }
     });
-    let mut transaction = pool.begin().await?;
     let updated = sqlx::query("UPDATE accounts SET encrypted_cookie=?1, updated_at=?2 WHERE id=?3")
         .bind(encrypted_cookie)
         .bind(Utc::now().to_rfc3339())
@@ -336,7 +365,7 @@ pub async fn persist_native_session(
     .bind(account_id)
     .bind(encrypted_native)
     .bind(
-        chrono::DateTime::from_timestamp(record.logged_in_at, 0)
+        chrono::DateTime::from_timestamp(effective_record.logged_in_at, 0)
             .unwrap_or_else(Utc::now)
             .to_rfc3339(),
     )
@@ -1737,5 +1766,78 @@ mod tests {
                     .any(|window| window == first.user_agent.as_bytes())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn persist_native_session_preserves_newer_sid_guard_for_same_session() {
+        let pool = init_pool("sqlite::memory:").await.unwrap();
+        let secret = crate::crypto::SecretBox::new(&[63; 32]);
+        let now = Utc::now();
+        let old_cookie = "sessionid=same-sid-001; sid_guard=same-sid-001%7C1794452392%7C5184000%7CMon%2C+11-Jan-2027+02%3A59%3A52+GMT";
+        let newer_cookie = "sessionid=same-sid-001; sid_guard=same-sid-001%7C1796694469%7C4927731%7CWed%2C+03-Feb-2027+02%3A36%3A40+GMT";
+
+        insert_account(
+            &pool,
+            &Account {
+                id: "acc_sid_preserve".into(),
+                alias: "续期保留测试".into(),
+                sec_uid: Some("sec_test".into()),
+                uid: Some("99191692311".into()),
+                nickname: Some("tester".into()),
+                avatar_url: None,
+                encrypted_cookie: secret.encrypt(newer_cookie.as_bytes()).unwrap(),
+                status: "ACTIVE".into(),
+                bark_key_override: None,
+                last_checked_at: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+        let stale_native = crate::douyin::login::NativeSessionRecord {
+            device: crate::douyin::login::NativeDevice::derive("acc_sid_preserve"),
+            cookie: old_cookie.into(),
+            uid: "99191692311".into(),
+            sec_uid: "sec_test".into(),
+            nickname: "tester".into(),
+            avatar_url: String::new(),
+            mobile: String::new(),
+            session_key: None,
+            d_ticket: None,
+            x_tt_token: Some("tok".into()),
+            token_encrypted: None,
+            ts_sign: None,
+            attest_ts_sign: None,
+            mfa_token: None,
+            guard_key_hex: None,
+            guard_server_data: None,
+            dtrait_pk1_pem: None,
+            dtrait_version: None,
+            logged_in_at: 1794452392,
+            last_verified_at: Some(1796694470),
+            last_beat_at: Some(1796694470),
+        };
+        persist_native_session(&pool, &secret, "acc_sid_preserve", &stale_native)
+            .await
+            .unwrap();
+
+        let saved_account = get_account(&pool, "acc_sid_preserve").await.unwrap().unwrap();
+        let saved_cookie = String::from_utf8(secret.decrypt(&saved_account.encrypted_cookie).unwrap()).unwrap();
+        let saved_native = load_native_session(&pool, &secret, "acc_sid_preserve")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::douyin::im_auth::sid_guard_expiry(&saved_cookie),
+            crate::douyin::im_auth::sid_guard_expiry(newer_cookie),
+            "原生会话巡检不得把已续期的 sid_guard 回滚为旧值"
+        );
+        assert_eq!(
+            crate::douyin::im_auth::sid_guard_expiry(&saved_native.cookie),
+            crate::douyin::im_auth::sid_guard_expiry(newer_cookie),
+            "account_native_sessions 也必须保留更新后的 sid_guard"
+        );
     }
 }
