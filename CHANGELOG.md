@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### 🐛 Bug Fixes
+- 修复 Web 身份 Token 续期（`/passport/token/beat/web/`）因未剥离 4 字节小端 IEEE CRC32 校验尾部及误判 3 号轮转元数据字段导致的续期必败问题
+- 修复 `persist_im_session` 未同步更新 `account_native_sessions` 以及 10 分钟原生巡检回滚已续期 `sid_guard` 的双表覆盖问题
+- 修复抖音 `/passport/*` 滑动续签 `sid_guard` 叠加 `ensure_guard_bound` 无效换票污染内存 Cookie 引发的 `SESSION_UNCONFIRMED` 续火花中断问题
+- 将 Guard 票据本地最大保守有效期对齐至 180 天，避免滚动续期会话在 30 天处提前失效
+
 ## [0.1.0] - 2026-11-12
 
 ### 🚀 Features
